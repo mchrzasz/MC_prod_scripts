@@ -1,0 +1,894 @@
+#!/usr/bin/env python3
+"""
+Create and publish a generic MC dataset collection 
+
+For the given production IDs the script
+  1. checks the gbasf2 environment and the grid proxy (group belle_dataprod), that the
+     productions are Done, that they share campaign, MC event type and beam energy, and that
+     none of them is already in a published version of the collection; otherwise it stops
+     before changing anything (--allow-republished: publish a new version with them anyway);
+  2. exports the production metadata and registers the datasets in the DSS
+     (gb2_prod_show_metadata, gb2_ds_searcher_create dataset --bkg_level ...),
+     skipping productions whose datasets are already there; the background level comes from
+     the FabricationType of the grid_*.json requests next to the InfoMC files
+     (MCProduction: BGx1, MCProductionBGx0: BGx0) and a different --bkg-level is refused;
+  3. writes the dataset LPN list (one LPN per line, no duplicates) from the DSS and checks
+     that every production contributes datasets;
+  4. sums luminosityGenerated (/nb) of the InfoMC files of the productions, converted to /fb;
+  5. creates /belle/collection/test/<prefix>_<campaign>_<ds>_<energy>_test_v<N>
+     (N = next free version) and checks its description, luminosity and dataset list;
+  6. publishes it as /belle/collection/MC/<campaign>_<ds>_<energy>_v<N> and checks the result.
+
+Every step changing the grid asks for confirmation (--yes: never ask, --dry-run: only print).
+Re-running the same command resumes: productions already in the DSS, an identical test
+collection and an identical published collection are not created again.
+
+Load the gbasf2 environment first:
+  source /cvmfs/belle.kek.jp/grid/gbasf2/pro/bashrc -g belle_dataprod
+
+Example:
+  b2dp-mc-collection -p 50001-50012 --info data/mcrd_processing/MC16rd_proc16_Issue-123 \\
+      --test-prefix mchrzasz
+
+
+Usage:
+   ./b2dp-mc-collection -p 50001-50012 --info mcrd_processing/ --test-prefix mchrzasz --dry-run
+
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+DATAPROD_GROUP = "belle_dataprod"
+GB2_SETUP = "/cvmfs/belle.kek.jp/grid/gbasf2/pro/bashrc"
+REQUIRED_COMMANDS = ("gb2_proxy_info", "gb2_prod_status", "gb2_prod_show_metadata", "gb2_ds_searcher_create",
+                     "gb2_ds_search", "gb2_ds_collection")
+TEST_ROOT = "/belle/collection/test"
+MC_ROOT = "/belle/collection/MC"
+NAME_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*$")
+EXP_IN_LPN_RX = re.compile(r"/e(\d{4})/")
+EXP_IN_NAME_RX = re.compile(r"_exp(\d{4})")
+PROD_IN_LPN_RX = re.compile(r"/prod(\d+)/")
+# FabricationType of a grid request -> background level of its datasets in the DSS
+FABRICATION_BKG = {"MCProduction": "BGx1", "MCProductionBGx0": "BGx0"}
+DEFAULT_BKG_LEVEL = "BGx1"
+
+
+class CollectionError(Exception):
+    """Fatal, user-facing error."""
+
+
+class Declined(Exception):
+    """The user did not confirm a step."""
+
+
+# --------------------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------------------
+_COLORS = {"red": 31, "green": 32, "yellow": 33, "blue": 34, "magenta": 35, "grey": 90}
+
+
+def color(text, name):
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
+        return str(text)
+    return f"\033[{_COLORS[name]}m{text}\033[0m"
+
+
+def info(msg):
+    print(color(msg, "blue"))
+
+
+def ok(msg):
+    print(color(msg, "green"))
+
+
+def warn(msg):
+    print(color(f"WARNING: {msg}", "yellow"))
+
+
+def error(msg):
+    print(color(f"ERROR: {msg}", "red"))
+
+
+def now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def compress(numbers, sep=", "):
+    """[1, 2, 3, 7] -> '1-3, 7'"""
+    ranges = []
+    for n in sorted(set(numbers)):
+        if ranges and n == ranges[-1][1] + 1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    return sep.join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+
+
+def parse_ids(tokens):
+    """['50001-50003', '50007,50009'] -> [50001, 50002, 50003, 50007, 50009] ('a:b' ranges work too)."""
+    ids = set()
+    for part in filter(None, re.split(r"[,\s]+", " ".join(tokens))):
+        m = re.fullmatch(r"(\d+)(?:[-:](\d+))?", part)
+        if not m or int(m.group(2) or m.group(1)) < int(m.group(1)):
+            raise CollectionError(f"Invalid production ID or range: {part!r}")
+        ids.update(range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1))
+    if not ids:
+        raise CollectionError("No production IDs given")
+    return sorted(ids)
+
+
+def fmt_lumi(value):
+    return f"{value:.6f}".rstrip("0").rstrip(".")
+
+
+def to_float(text):
+    m = re.match(r"\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)", str(text or ""))
+    return float(m.group(1)) if m else None
+
+
+def lumi_close(a, b):
+    """Equal within the 3 decimals printed by gb2_ds_search (plus 0.01 % relative)."""
+    return abs(a - b) <= 5e-4 + 1e-4 * abs(b)
+
+
+def table(rows, headers):
+    rows = [["" if c is None else str(c) for c in r] for r in rows]
+    widths = [max([len(h)] + [len(r[i]) for r in rows]) for i, h in enumerate(headers)]
+    lines = ["  ".join(h.ljust(w) for h, w in zip(headers, widths)).rstrip(), "  ".join("-" * w for w in widths)]
+    lines += ["  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+    return "\n".join(lines)
+
+
+def show_fields(fields):
+    width = max(len(k) for k, _ in fields)
+    for key, value in fields:
+        print(f"  {key.ljust(width)} : {value}")
+
+
+def ask(question):
+    return input(color(f"{question} [y/N] ", "magenta")).strip().lower() in ("y", "yes")
+
+
+def confirm(args, question):
+    if args.yes or args.dry_run:
+        return True
+    if not sys.stdin.isatty():
+        raise CollectionError(f"{question} -> needs confirmation: run interactively or pass --yes")
+    return ask(question)
+
+
+# --------------------------------------------------------------------------------------
+# gbasf2 commands
+# --------------------------------------------------------------------------------------
+class Grid:
+    """Runs gb2_* commands in the current (gbasf2) environment; commands changing the grid
+    are only printed with --dry-run. Every executed command is logged."""
+
+    def __init__(self, dry_run=False, yes=False):
+        self.dry_run = dry_run
+        self.yes = yes
+        self.log_path = None
+        self._pending = []
+
+    def set_log(self, path, command):
+        self.log_path = Path(path)
+        with open(self.log_path, "a") as log:
+            log.write(f"# {now()}  {command}\n" + "".join(self._pending))
+        self._pending = []
+
+    def _log(self, cmd, returncode):
+        line = f"{now()}  exit={returncode}  {shlex.join(cmd)}\n"
+        if self.log_path is None:
+            self._pending.append(line)
+        else:
+            with open(self.log_path, "a") as log:
+                log.write(line)
+
+    def query(self, cmd, check=True):
+        """Read-only command: output captured, stdin closed so that it can never wait for an answer."""
+        print(color(f"$ {shlex.join(cmd)}", "grey"), flush=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self._log(cmd, res.returncode)
+        if check and res.returncode != 0:
+            raise CollectionError(f"{cmd[0]} failed (exit code {res.returncode}):\n{res.stdout}{res.stderr}".rstrip())
+        return res
+
+    def change(self, cmd):
+        """Command changing the grid: output goes to the terminal; with --yes its own
+        confirmation prompts are answered 'y' (like 'yes | gb2_ds_collection ...')."""
+        print(color(f"$ {shlex.join(cmd)}", "magenta"), flush=True)
+        if self.dry_run:
+            print(color("  [dry-run] not executed", "yellow"))
+            return
+        res = subprocess.run(cmd, input="y\n" * 5 if self.yes else None, text=True)
+        self._log(cmd, res.returncode)
+        if res.returncode != 0:
+            raise CollectionError(f"{cmd[0]} failed (exit code {res.returncode})")
+
+
+class Production:
+    """One row of gb2_prod_status --output_json, plus its DSS datasets and InfoMC entry."""
+
+    def __init__(self, row):
+        self.id = int(row["ProductionID"])
+        self.name = str(row.get("ProductionName") or "")
+        self.status = str(row.get("Status") or "")
+        self.campaign = str(row.get("Campaign") or "")
+        self.sample = str(row.get("MCEventType") or "")
+        self.energy = str(row.get("BeamEnergy") or "")
+        self.lpns = []
+        self.info = None
+
+    @property
+    def kind(self):
+        return self.campaign, self.sample, self.energy
+
+
+# --------------------------------------------------------------------------------------
+# InfoMC files (luminosityGenerated)
+# --------------------------------------------------------------------------------------
+_YAML_KEY_RX = re.compile(r"""^(?P<indent> *)(?P<key>"[^"]*"|'[^']*'|[^\s"'#-][^:]*?)\s*:(?:\s+(?P<value>\S.*?))?\s*$""")
+
+
+def _yaml_scalar(value):
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    if value.lower() in ("null", "~"):
+        return None
+    if value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    for cast in (int, float):
+        try:
+            return cast(value)
+        except ValueError:
+            pass
+    return value
+
+
+def parse_simple_yaml(text):
+    """
+    Minimal reader of the block-style YAML written by yaml.dump (InfoMC files), used when PyYAML
+    is not available (e.g. in the gbasf2 python): nested mappings with scalar values only,
+    sequences and the continuation lines of multi-line scalars are skipped.
+    """
+    root = {}
+    stack = [(-1, root)]
+    scalar_indent = None
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if scalar_indent is not None and indent > scalar_indent:
+            continue
+        scalar_indent = None
+        m = _YAML_KEY_RX.match(line)
+        if not m:
+            continue
+        while stack[-1][0] >= indent:
+            stack.pop()
+        parent = stack[-1][1]
+        key = m.group("key").strip("'\"")
+        if m.group("value") is None:
+            parent[key] = {}
+            stack.append((indent, parent[key]))
+        else:
+            parent[key] = _yaml_scalar(m.group("value"))
+            scalar_indent = indent
+    return root
+
+
+def load_yaml(text):
+    try:
+        import yaml
+    except ImportError:
+        return parse_simple_yaml(text)
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError:  # e.g. python-specific tags written by yaml.dump
+        return parse_simple_yaml(text)
+
+
+class InfoEntry:
+    """datasets.<sample> block of an InfoMC_*.yaml file written by b2dp-prepare-MCrd."""
+
+    def __init__(self, path, sample, data):
+        self.path = path
+        self.sample = str(sample)
+        self.name = str(data.get("ProductionName") or "")
+        self.energy = str(data.get("beamEnergy") or "")
+        self.lumi_nb = to_float(data.get("luminosityGenerated")) if data.get("luminosityGenerated") is not None else None
+
+
+def info_files(paths):
+    files = []
+    for path in map(Path, paths):
+        if path.is_dir():
+            files += sorted(f for f in path.rglob("Info*") if f.is_file() and f.suffix in (".yaml", ".yml", ".json"))
+        elif path.is_file():
+            files.append(path)
+        else:
+            raise CollectionError(f"--info: no such file or directory: {path}")
+    if not files:
+        raise CollectionError(f"No Info*.yaml / Info*.json files in {', '.join(map(str, paths))}")
+    return files
+
+
+def load_info_entries(paths):
+    entries = []
+    for path in info_files(paths):
+        try:
+            text = path.read_text()
+            content = json.loads(text) if path.suffix == ".json" else load_yaml(text)
+        except (OSError, ValueError) as e:
+            warn(f"Skipping unreadable {path}: {e}")
+            continue
+        datasets = content.get("datasets") if isinstance(content, dict) else None
+        for sample, data in (datasets if isinstance(datasets, dict) else {}).items():
+            if isinstance(data, dict) and data.get("ProductionName"):
+                entries.append(InfoEntry(path, sample, data))
+    return entries
+
+
+def match_info(prod, entries):
+    """
+    InfoMC entry of a production: same sample and beam energy, and the InfoMC ProductionName equal
+    to the production name or a prefix of it (b2dp-prepare-MCrd -resub appends a suffix to the
+    grid name only). The longest such name wins.
+    """
+    candidates = [e for e in entries if e.sample == prod.sample and e.name and prod.name.startswith(e.name)
+                  and (not e.energy or not prod.energy or e.energy == prod.energy)]
+    if not candidates:
+        return None
+    longest = max(len(e.name) for e in candidates)
+    best = [e for e in candidates if len(e.name) == longest]
+    if len({e.lumi_nb for e in best}) > 1:
+        raise CollectionError(f"Production {prod.id} ({prod.name}) matches InfoMC entries with different "
+                              "luminosities:\n  " + "\n  ".join(str(e.path) for e in best)
+                              + "\nPass more specific --info paths.")
+    return best[0]
+
+
+# --------------------------------------------------------------------------------------
+# steps
+# --------------------------------------------------------------------------------------
+def check_environment(grid):
+    missing = [c for c in REQUIRED_COMMANDS if not shutil.which(c)]
+    if missing:
+        raise CollectionError(f"gbasf2 commands not found ({', '.join(missing)}). Load the environment first:\n"
+                              f"  source {GB2_SETUP} -g {DATAPROD_GROUP}")
+    res = grid.query(["gb2_proxy_info"], check=False)
+    text = res.stdout + res.stderr
+    group = re.search(r"DIRAC group\s*:\s*(\S+)", text)
+    left = re.search(r"timeleft\s*:\s*(\d+):(\d+):(\d+)", text)
+    if not group or not left or not any(int(x) for x in left.groups()):
+        raise CollectionError(f"No valid grid proxy: run  gb2_proxy_init -g {DATAPROD_GROUP}\n{text.strip()}")
+    if group.group(1) != DATAPROD_GROUP:
+        raise CollectionError(f"The grid proxy is for group {group.group(1)}, collections need {DATAPROD_GROUP}: "
+                              f"run  gb2_proxy_init -g {DATAPROD_GROUP}")
+    if int(left.group(1)) < 1:
+        warn(f"The grid proxy expires in less than one hour ({':'.join(left.groups())})")
+    dirac = os.environ.get("DIRAC", "")
+    server = "CERTIFICATION" if "certification" in dirac.lower() else "production" if dirac else "unknown ($DIRAC unset)"
+    info(f"gbasf2 server: {server}")
+    return server
+
+
+def production_info(grid, prod_ids):
+    """Productions from gb2_prod_status --output_json (ProductionName, Status, Campaign, MCEventType, BeamEnergy)."""
+    rows = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "status.json"
+
+        def query(ids):
+            out.unlink(missing_ok=True)
+            res = grid.query(["gb2_prod_status", "-l", "-p", *map(str, ids), "--output_json", str(out)], check=False)
+            try:
+                data = json.loads(out.read_text() or "[]") if out.is_file() else []
+            except ValueError as e:
+                raise CollectionError(f"Cannot read the output of gb2_prod_status: {e}")
+            if isinstance(data, dict):
+                data = [data] if "ProductionID" in data else list(data.values())
+            for row in data:
+                if isinstance(row, dict) and str(row.get("ProductionID", "")).isdigit():
+                    rows[int(row["ProductionID"])] = row
+            return res
+
+        res = query(prod_ids)
+        if len(prod_ids) > 1:  # one by one, in case -p took a single ID
+            for prod_id in [p for p in prod_ids if p not in rows]:
+                res = query([prod_id])
+    missing = [p for p in prod_ids if p not in rows]
+    if missing:
+        raise CollectionError(f"gb2_prod_status returned nothing for production(s) {compress(missing)}\n"
+                              f"{res.stdout}{res.stderr}".rstrip())
+    return [Production(rows[p]) for p in prod_ids]
+
+
+def check_productions(args, prods):
+    not_done = [p for p in prods if p.status != "Done"]
+    if not not_done:
+        return
+    msg = "Productions not Done:\n" + table([[p.id, p.name, p.status] for p in not_done], ["prodID", "name", "status"])
+    if not args.allow_incomplete:
+        raise CollectionError(msg + "\nWait until they are Done (or use --allow-incomplete).")
+    warn(msg)
+
+
+def collection_name(args, prods):
+    kinds = sorted({p.kind for p in prods})
+    listing = "\n".join(f"  campaign={c} MC event type={s} beam energy={e}" for c, s, e in kinds)
+    if args.name:
+        if len(kinds) > 1:
+            warn(f"Mixed collection {args.name}:\n{listing}")
+        name = args.name
+    elif len(kinds) > 1:
+        raise CollectionError(f"The productions do not share campaign, MC event type and beam energy:\n{listing}\n"
+                              "Select the productions of one sample, or pass --name and --description.")
+    elif not all(kinds[0]):
+        raise CollectionError(f"Campaign, MC event type or beam energy missing in gb2_prod_status:\n{listing}\n"
+                              "Pass --name.")
+    else:
+        name = "_".join(kinds[0])
+    if not NAME_RX.match(name):
+        raise CollectionError(f"Invalid collection name {name!r}")
+    return name
+
+
+def info_luminosity(args, prods):
+    """Sum of luminosityGenerated (/nb) of the InfoMC entries of the productions, in /fb (None without --info)."""
+    if not args.info:
+        return None
+    entries = load_info_entries(args.info)
+    for p in prods:
+        p.info = match_info(p, entries)
+    problems = [f"{p.id} {p.name}: no InfoMC entry" for p in prods if p.info is None]
+    problems += [f"{p.id} {p.name}: no luminosityGenerated in {p.info.path}"
+                 for p in prods if p.info is not None and p.info.lumi_nb is None]
+    shared = Counter((str(p.info.path), p.info.sample) for p in prods if p.info is not None)
+    problems += [f"{path} ({sample}) matches {n} productions" for (path, sample), n in shared.items() if n > 1]
+    if problems:
+        msg = "Cannot take the luminosity from the InfoMC files:\n  " + "\n  ".join(problems)
+        if args.lumi is None:
+            raise CollectionError(msg + "\nCheck --info, or pass --lumi <value in /fb>.")
+        warn(msg)
+        return None
+    return sum(p.info.lumi_nb for p in prods) / 1e6
+
+
+def request_files(paths):
+    """grid_*.json requests of b2dp-prepare-MCrd next to the InfoMC files: in the --info directories
+    (recursively) and in the directories of the --info files."""
+    files = set()
+    for path in map(Path, paths or []):
+        files.update(path.rglob("grid_*.json") if path.is_dir() else path.parent.glob("grid_*.json"))
+    return sorted(files)
+
+
+def background_level(args, prods):
+    """
+    Background level of the productions from the FabricationType of their grid_*.json requests
+    (MCProduction: BGx1, MCProductionBGx0: BGx0), matched by ProductionName. An explicit
+    --bkg-level must agree; without requests, --bkg-level (or BGx1) is used unchecked.
+    """
+    requests = {}
+    for path in request_files(args.info):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("ProductionName"):
+            requests.setdefault(str(data["ProductionName"]), []).append((path, str(data.get("FabricationType") or "")))
+    rows, unchecked = [], {}
+    for p in prods:
+        types = sorted({ftype for _, ftype in requests.get(p.name, [])})
+        if len(types) > 1:
+            raise CollectionError(f"The requests of production {p.id} have different FabricationTypes:\n  "
+                                  + "\n  ".join(f"{path}: {ftype}" for path, ftype in requests[p.name]))
+        if not types:
+            reason = "no grid_*.json request with its ProductionName " + ("under --info" if args.info else "(no --info)")
+        elif types[0] not in FABRICATION_BKG:
+            reason = f"unknown FabricationType {types[0]!r}"
+        else:
+            rows.append([p.id, p.name, types[0], FABRICATION_BKG[types[0]], requests[p.name][0][0]])
+            continue
+        unchecked.setdefault(reason, []).append(p.id)
+
+    headers = ["prodID", "production name", "FabricationType", "bkg level", "request"]
+    levels = sorted({row[3] for row in rows})
+    if len(levels) > 1:
+        raise CollectionError("The productions have different background levels (FabricationType of their "
+                              f"requests):\n{table(rows, headers)}\nSelect the productions of one level.")
+    level = levels[0] if levels else None
+    if args.bkg_level and level and args.bkg_level != level:
+        raise CollectionError(f"--bkg-level {args.bkg_level} does not match the requests of the productions:\n"
+                              f"{table(rows, headers)}\nUse --bkg-level {level}, or leave it out.")
+    chosen = args.bkg_level or level or DEFAULT_BKG_LEVEL
+    if unchecked:
+        warn(f"Background level {chosen} not checked against the requests of: "
+             + "; ".join(f"{compress(ids)} ({reason})" for reason, ids in unchecked.items()))
+    else:
+        info(f"Background level {chosen} (FabricationType {rows[0][2]} of the requests)")
+    return chosen
+
+
+def extract_lpns(text):
+    lpns = []
+    for line in text.splitlines():
+        token = line.split()[0] if line.split() else ""
+        if token.startswith("/belle/") and not token.startswith("/belle/collection/"):
+            lpns.append(token.rstrip(",;"))
+    return lpns
+
+
+def dss_lpns(grid, workdir, prod, data_level=None, bkg_level=None):
+    """Dataset LPNs of a production in the DSS, optionally filtered by data and background level."""
+    out = workdir / f"dss_{prod.id}{'_' + data_level if data_level else ''}.txt"
+    out.unlink(missing_ok=True)
+    cmd = ["gb2_ds_search", "dataset", "--data_type", "mc", "--production_id", str(prod.id)]
+    if data_level:
+        cmd += ["--data_level", data_level]
+    if bkg_level:
+        cmd += ["--bkg_level", bkg_level]
+    res = grid.query(cmd + ["-o", str(out.resolve())])
+    return extract_lpns(out.read_text() if out.is_file() else res.stdout)
+
+
+def find_in_dss(args, grid, workdir, prods):
+    """Read-only: fill the DSS datasets of the productions; return the productions still to register."""
+    todo = []
+    for p in prods:
+        p.lpns = dss_lpns(grid, workdir, p, args.data_level, args.bkg_level)
+        if p.lpns:
+            continue
+        other = dss_lpns(grid, workdir, p)
+        if other:
+            raise CollectionError(f"Production {p.id} has {len(other)} datasets in the DSS, but none with data level "
+                                  f"{args.data_level} and background level {args.bkg_level} (e.g. {other[0]}): "
+                                  "check --data-level / --bkg-level")
+        todo.append(p)
+    if todo:
+        info(f"Not yet in the DSS: {compress(p.id for p in todo)}")
+    else:
+        ok(f"The datasets of all {len(prods)} productions are in the DSS")
+    return todo
+
+
+def register_in_dss(args, grid, workdir, todo):
+    """Export the metadata and create the DSS datasets of the productions not yet in the DSS."""
+    if not todo:
+        return
+    if not confirm(args, f"Register the datasets of {len(todo)} production(s) in the DSS with "
+                         f"--bkg_level {args.bkg_level}?"):
+        raise Declined("DSS registration not confirmed")
+    for p in todo:
+        metadata = (workdir / f"metadata_{p.id}.txt").resolve()
+        grid.change(["gb2_prod_show_metadata", "-p", str(p.id), "-o", str(metadata)])
+        if not args.dry_run and (not metadata.is_file() or metadata.stat().st_size == 0):
+            raise CollectionError(f"gb2_prod_show_metadata wrote no metadata for production {p.id}")
+        grid.change(["gb2_ds_searcher_create", "dataset", "-i", str(metadata), "--bkg_level", args.bkg_level])
+        if args.dry_run:
+            continue
+        p.lpns = dss_lpns(grid, workdir, p, args.data_level, args.bkg_level)
+        if not p.lpns:
+            raise CollectionError(f"No {args.data_level} datasets of production {p.id} in the DSS after the "
+                                  "registration; re-run later if the DSS is slow to update")
+        ok(f"Production {p.id}: {len(p.lpns)} {args.data_level} dataset(s) registered")
+
+
+def dataset_list(args, prods):
+    """Sorted LPN list without duplicates; every production has to contribute."""
+    counts = Counter(lpn for p in prods for lpn in p.lpns)
+    dupes = sorted(lpn for lpn, n in counts.items() if n > 1)
+    if dupes:
+        warn(f"{len(dupes)} duplicated LPN(s) kept once, e.g. {dupes[0]}")
+    empty = [p.id for p in prods if not p.lpns]
+    if empty:
+        msg = f"No {args.data_level} datasets in the DSS for production(s) {compress(empty)}"
+        if not args.dry_run:
+            raise CollectionError(msg)
+        warn(msg + ": the dry-run LPN list is incomplete")
+    return sorted(counts)
+
+
+def default_description(prods, lpns):
+    kinds = {p.kind for p in prods}
+    if len(kinds) > 1:
+        raise CollectionError("Pass --description: the productions mix campaign / MC event type / beam energy")
+    campaign, sample, energy = kinds.pop()
+    exps = {int(m.group(1)) for lpn in lpns for m in [EXP_IN_LPN_RX.search(lpn)] if m}
+    exps = exps or {int(m.group(1)) for p in prods for m in [EXP_IN_NAME_RX.search(p.name)] if m}
+    return f"Collection {campaign} for {sample} - {energy}" + (f" - exp {compress(exps, ',')}" if exps else "")
+
+
+def list_collections(grid, root):
+    out = grid.query(["gb2_ds_search", "collection", "--list_all_collections", f"{root}/*"]).stdout
+    return {line.split()[0] for line in out.splitlines() if line.split() and line.split()[0].startswith(root + "/")}
+
+
+def mc_path(name, version):
+    return f"{MC_ROOT}/{name}_v{version}"
+
+
+def mc_versions(collections, name):
+    rx = re.compile(re.escape(f"{MC_ROOT}/{name}_v") + r"(\d+)$")
+    return sorted(int(m.group(1)) for c in collections for m in [rx.match(c)] if m)
+
+
+def collection_datasets(grid, path):
+    return extract_lpns(grid.query(["gb2_ds_search", "collection", "--list_datasets", path]).stdout)
+
+
+def published_versions(grid, name):
+    """{N: dataset LPNs} of the published collections /belle/collection/MC/<name>_v<N>."""
+    return {v: collection_datasets(grid, mc_path(name, v)) for v in mc_versions(list_collections(grid, MC_ROOT), name)}
+
+
+def check_not_published(args, prods, name, published):
+    """Stop, before any grid change, if productions have datasets in a published version of the collection."""
+    found = {}
+    for v, datasets in sorted(published.items()):
+        ids = {int(m.group(1)) for lpn in datasets for m in [PROD_IN_LPN_RX.search(lpn)] if m}
+        for p in prods:
+            if p.id in ids:
+                found.setdefault(p.id, []).append(mc_path(name, v))
+    if not found:
+        return
+    msg = (f"{len(found)} of the {len(prods)} productions {'is' if len(found) == 1 else 'are'} already published:\n"
+           + table([[p.id, p.name, ", ".join(found[p.id])] for p in prods if p.id in found],
+                   ["prodID", "production name", "published in"]))
+    if not args.allow_republished:
+        raise CollectionError(msg + "\nNothing was changed. To publish a new version containing them anyway "
+                              "(e.g. one replacing an older version), pass --allow-republished.")
+    warn(msg)
+
+
+def inspect_collection(grid, path, datasets=None):
+    """Print the metadata of a collection; return (metadata dict, dataset LPNs)."""
+    out = grid.query(["gb2_ds_search", "collection", "--get_metadata", path]).stdout
+    print(out.strip())
+    meta = {}
+    for line in out.splitlines():
+        m = re.match(r"^\s*(\w+)\s*:(.*)$", line)
+        if m:
+            meta.setdefault(m.group(1), m.group(2).strip())
+    return meta, collection_datasets(grid, path) if datasets is None else datasets
+
+
+def check_collection(meta, datasets, lpns, description, lumi):
+    """Compare a collection with the request; print the result and return the failed checks."""
+    found_lumi = to_float(meta.get("int_luminosity"))
+    missing, extra = sorted(set(lpns) - set(datasets)), sorted(set(datasets) - set(lpns))
+    n_found = f"{len(datasets)}" + (f" ({len(missing)} missing, {len(extra)} unexpected)" if missing or extra else "")
+    checks = [
+        ("description", meta.get("description", ""), description, meta.get("description", "") == description),
+        ("int_luminosity", meta.get("int_luminosity", ""), f"{fmt_lumi(lumi)} /fb",
+         found_lumi is not None and lumi_close(found_lumi, lumi)),
+        ("datasets", n_found, len(lpns), not missing and not extra and len(datasets) == len(set(datasets))),
+    ]
+    print(table([[name, found, wanted, "OK" if good else "FAILED"] for name, found, wanted, good in checks],
+                ["check", "collection", "request", "result"]))
+    for lpn in missing[:5]:
+        print(f"  missing    {lpn}")
+    for lpn in extra[:5]:
+        print(f"  unexpected {lpn}")
+    return [name for name, _, _, good in checks if not good]
+
+
+def write_record(path, **fields):
+    record = json.loads(path.read_text()) if path.is_file() else {}
+    record.update(fields)
+    path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+
+# --------------------------------------------------------------------------------------
+# main flow
+# --------------------------------------------------------------------------------------
+def run(args):
+    prod_ids = parse_ids(args.prod)
+    if args.lumi is None and not args.info:
+        raise CollectionError("The integrated luminosity is needed: pass --info <InfoMC files or the campaign "
+                              "directory of b2dp-prepare-MCrd> or --lumi <value in /fb>")
+    if args.lumi is not None and args.lumi <= 0:
+        raise CollectionError("--lumi must be positive")
+    if args.version is not None and args.version < 1:
+        raise CollectionError("--version must be at least 1")
+    if not NAME_RX.match(args.test_prefix):
+        raise CollectionError(f"Invalid --test-prefix {args.test_prefix!r}")
+
+    # 1. environment and productions
+    command = shlex.join(["b2dp-mc-collection"] + args.argv)
+    grid = Grid(dry_run=args.dry_run, yes=args.yes)
+    server = check_environment(grid)
+    prods = production_info(grid, prod_ids)
+    check_productions(args, prods)
+    name = collection_name(args, prods)
+    workdir = Path(args.workdir) if args.workdir else Path("collections") / name
+    workdir.mkdir(parents=True, exist_ok=True)
+    grid.set_log(workdir / "commands.log", command)
+    info_lumi = info_luminosity(args, prods)
+    args.bkg_level = background_level(args, prods)
+
+    # 2. read-only: DSS content and published versions of the collection. Stop here, before any
+    #    change, if (some of) the productions are already published
+    todo = find_in_dss(args, grid, workdir, prods)
+    published = published_versions(grid, name)
+    registered = {lpn for p in prods for lpn in p.lpns}
+    already = None if todo else next((v for v in sorted(published, reverse=True)
+                                      if args.version in (None, v) and set(published[v]) == registered), None)
+    if already is None:
+        check_not_published(args, prods, name, published)
+        if args.version in published:
+            raise CollectionError(f"{mc_path(name, args.version)} exists with other datasets: choose another --version")
+
+    # 3.-4. DSS registration, LPN list, luminosity
+    register_in_dss(args, grid, workdir, todo)
+    lpns = dataset_list(args, prods)
+    if args.lumi is not None:
+        lumi, lumi_source = args.lumi, "--lumi"
+        if info_lumi is not None and not lumi_close(info_lumi, lumi):
+            warn(f"--lumi {fmt_lumi(lumi)} /fb differs from the InfoMC luminosity {fmt_lumi(info_lumi)} /fb")
+    else:
+        lumi, lumi_source = round(info_lumi, 6), "sum of InfoMC luminosityGenerated / 1e6"
+        if lumi <= 0:
+            raise CollectionError(f"The InfoMC luminosity is {fmt_lumi(lumi)} /fb: check --info or pass --lumi")
+    print(table([[p.id, p.name, p.status, len(p.lpns),
+                  fmt_lumi(p.info.lumi_nb / 1e6) if p.info is not None and p.info.lumi_nb is not None else "-",
+                  p.info.path if p.info is not None else "-"] for p in prods],
+                ["prodID", "production name", "status", "datasets", "lumi /fb", "InfoMC file"]))
+    description = args.description or default_description(prods, lpns)
+
+    # 5. version: the published one with exactly these datasets, or the next free one
+    version = already if already is not None else args.version or max(published, default=0) + 1
+    test = f"{TEST_ROOT}/{args.test_prefix}_{name}_test_v{version}"
+    mc = mc_path(name, version)
+    lpn_file = workdir / f"{name}_v{version}_lpns.txt"
+    lpn_file.write_text("".join(f"{lpn}\n" for lpn in lpns))
+    record_file = workdir / f"collection_v{version}.json"
+    record = {
+        "command": command, "server": server,
+        "productions": [{"prod_id": p.id, "name": p.name, "status": p.status, "datasets": len(p.lpns),
+                         "lumi_generated_nb": p.info.lumi_nb if p.info is not None else None,
+                         "info_file": str(p.info.path) if p.info is not None else None} for p in prods],
+        "data_level": args.data_level, "bkg_level": args.bkg_level, "lpn_file": str(lpn_file),
+        "n_datasets": len(lpns), "int_lum_fb": lumi, "lumi_source": lumi_source, "description": description,
+        "version": version, "test_collection": test, "mc_collection": mc,
+    }
+
+    if already is not None:
+        ok(f"These {len(lpns)} datasets are already published as {mc}")
+        problems = check_collection(*inspect_collection(grid, mc, published[already]), lpns, description, lumi)
+        if problems:
+            warn(f"{mc} differs from this request in: {', '.join(problems)}")
+        if not args.dry_run:
+            write_record(record_file, **record, checked_at=now())
+        return 0
+
+    latest = mc_path(name, max(published)) if published else None
+    reference = args.reference or latest
+    if reference:
+        info(f"\nReference collection {reference}:")
+        _, datasets = inspect_collection(grid, reference, published[max(published)] if reference == latest else None)
+        info(f"{len(datasets)} datasets")
+
+    print()
+    info("Collection request")
+    show_fields([("gbasf2 server", server), ("productions", f"{compress(prod_ids)} ({len(prods)})"),
+                 ("datasets", f"{len(lpns)} ({args.data_level}, {args.bkg_level}): {lpn_file}"),
+                 ("luminosity", f"{fmt_lumi(lumi)} /fb ({lumi_source})"), ("description", description),
+                 ("test collection", test), ("MC collection", mc)])
+
+    # 5. test collection: create it, or re-use an identical one from a previous run
+    if test in list_collections(grid, TEST_ROOT):
+        info(f"{test} exists already, comparing it with the request:")
+        problems = check_collection(*inspect_collection(grid, test), lpns, description, lumi)
+        if problems:
+            raise CollectionError(f"{test} exists with a different {', '.join(problems)}: "
+                                  "pass another --test-prefix or --version")
+        ok(f"Re-using {test}")
+    else:
+        if not confirm(args, f"Create the test collection {test}?"):
+            raise Declined("test collection not created")
+        grid.change(["gb2_ds_collection", "create", test, "-i", str(lpn_file.resolve()),
+                     "--description", description, "--int_lum", fmt_lumi(lumi)])
+        if not args.dry_run:
+            write_record(record_file, **record, test_created_at=now())
+            info(f"Checking {test}:")
+            problems = check_collection(*inspect_collection(grid, test), lpns, description, lumi)
+            if problems:
+                msg = f"{test} differs from the request in: {', '.join(problems)}"
+                if args.yes or not sys.stdin.isatty():
+                    raise CollectionError(msg)
+                error(msg)
+                if args.no_publish or not ask("Publish it anyway?"):
+                    raise Declined("the test collection check failed")
+
+    # 6. publication
+    publish_cmd = ["gb2_ds_collection", "publish", mc, "--source", test]
+    if args.dry_run:
+        if not args.no_publish:
+            grid.change(publish_cmd)
+        info("Dry run: nothing was changed on the grid.")
+        return 0
+    write_record(record_file, **record)
+    if args.no_publish:
+        ok(f"Test collection ready: {test}")
+        info(f"Check it, then re-run the same command without --no-publish to publish it as {mc}")
+        return 0
+    if not confirm(args, f"Publish {test} as {mc}?"):
+        raise Declined(f"{mc} not published; re-run the same command to publish it")
+    grid.change(publish_cmd)
+    write_record(record_file, published_at=now())
+    info(f"Checking {mc}:")
+    problems = check_collection(*inspect_collection(grid, mc), lpns, description, lumi)
+    if problems:
+        raise CollectionError(f"{mc} was published but differs from the request in: {', '.join(problems)}")
+    ok(f"Published {mc}: {len(lpns)} datasets, {fmt_lumi(lumi)} /fb")
+    info(f"Record: {record_file}")
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="b2dp-mc-collection", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-p", "--prod", nargs="+", required=True, metavar="ID",
+                        help="production IDs, e.g. '50001 50002', '50001-50012' or '50001,50005'")
+    parser.add_argument("--info", nargs="+", metavar="PATH",
+                        help="InfoMC_*.yaml (or Info*.json) files written by b2dp-prepare-MCrd, or directories "
+                             "searched recursively for them (e.g. the campaign directory)")
+    parser.add_argument("--lumi", type=float, metavar="FB",
+                        help="integrated luminosity in /fb, instead of the InfoMC luminosityGenerated")
+    parser.add_argument("--bkg-level",
+                        help="background level of the datasets (default: from the FabricationType of the grid_*.json "
+                             "requests under --info: MCProduction -> BGx1, MCProductionBGx0 -> BGx0; BGx1 without "
+                             "requests). A value contradicting the requests is refused.")
+    parser.add_argument("--data-level", default="mdst", help="data level of the datasets (default: mdst)")
+    parser.add_argument("--name", help="collection name without _v<N> (default: <campaign>_<MC event type>_<beam energy>)")
+    parser.add_argument("--version", type=int, help="collection version (default: next free version)")
+    parser.add_argument("--test-prefix", default=os.environ.get("MCPROD_TEST_PREFIX", "MC"),
+                        help="prefix of the test collection, e.g. your initials (default: $MCPROD_TEST_PREFIX or MC)")
+    parser.add_argument("--description",
+                        help="collection description (default: 'Collection <campaign> for <ds> - <energy> - exp <list>')")
+    parser.add_argument("--reference", metavar="COLLECTION",
+                        help="existing collection to show for comparison (default: latest version of the same name)")
+    parser.add_argument("--workdir", help="directory for metadata, LPN list, log and record (default: ./collections/<name>)")
+    parser.add_argument("--no-publish", action="store_true", help="stop after creating and checking the test collection")
+    parser.add_argument("--allow-incomplete", action="store_true", help="accept productions that are not Done")
+    parser.add_argument("--allow-republished", action="store_true",
+                        help="go on although some productions are already in a published version of the collection "
+                             "(e.g. for a new version replacing an older one)")
+    parser.add_argument("--dry-run", action="store_true", help="only print the commands that would change the grid")
+    parser.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    return parser
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else [str(a) for a in argv]
+    args = build_parser().parse_args(argv)
+    args.argv = argv
+    try:
+        return run(args)
+    except Declined as e:
+        warn(f"Stopped: {e}")
+        return 1
+    except CollectionError as e:
+        error(str(e))
+        return 1
+    except KeyboardInterrupt:
+        print()
+        error("Interrupted")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
