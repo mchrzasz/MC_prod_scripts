@@ -9,6 +9,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -98,7 +99,8 @@ def campaign(tmp_path):
         exp_dir.mkdir(parents=True)
         (exp_dir / f"InfoMC_exp{exp:04d}_proc16_{CAMPAIGN}.yaml").write_text(info_yaml(exp, samples))
     for p in PRODS.values():  # the file name has no -resub suffix, the ProductionName has it
-        request = {"ProductionName": p["name"], "FabricationType": "MCProduction", "MCEventType": p["sample"]}
+        request = {"ProductionName": p["name"], "Campaign": CAMPAIGN, "MCEventType": p["sample"], "BeamEnergy": "4S",
+                   "FabricationType": "MCProduction"}
         (cdir / f"exp{p['exp']:04d}_proc16" / f"grid_{p['sample']}_{CAMPAIGN}_exp{p['exp']:04d}_proc16_eph3_4S.json"
          ).write_text(json.dumps(request, indent=4))
     return cdir
@@ -191,16 +193,71 @@ def test_background_level_unchecked_without_requests(grid, capsys):
     assert [c[c.index("--bkg_level") + 1] for c in grid.calls("gb2_ds_searcher_create")] == ["BGx1"]
 
 
+def test_infomc_from_the_request_directory(grid, tmp_path):
+    """Buckets b44 and b45 of one experiment (e.g. MCrdPromptRel9_Whizard): the grid names end with the bucket,
+    both InfoMC files have the same ProductionName but different luminosities."""
+    state = grid.state()
+    name = f"ddbar_{CAMPAIGN}_exp0012_proc16_eph3_4S"
+    for (prod_id, bucket), lumi_nb in zip((("50001", "b44"), ("50002", "b45")), (1.0e6, 0.25e6)):
+        state["prods"][prod_id].update(name=f"{name}_{bucket}", exp=12)
+        exp_dir = tmp_path / "Whizard" / bucket / "exp0012_proc16"
+        exp_dir.mkdir(parents=True)
+        (exp_dir / f"InfoMC_exp0012_proc16_{CAMPAIGN}.yaml").write_text(yaml.dump(
+            {"datasets": {"ddbar": {"beamEnergy": "4S", "luminosityGenerated": lumi_nb, "ProductionName": name}}}))
+        (exp_dir / f"grid_{name}.json").write_text(json.dumps({"ProductionName": f"{name}_{bucket}",
+                                                              "FabricationType": "MCProduction"}))
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    assert run("-p", "50001-50002", "--info", tmp_path / "Whizard", "--yes") == 0
+    assert grid.state()["collections"][MC]["int_lum"] == 1.25
+
+
+def test_infomc_matched_by_name_without_requests():
+    def entry(name):
+        return mc.InfoEntry(Path(f"{name}/InfoMC.yaml"), "ddbar", {"ProductionName": name, "beamEnergy": "4S",
+                                                                   "luminosityGenerated": len(name)})
+    prod = mc.Production({"ProductionID": 1, "ProductionName": "ddbar_X_exp0012_proc16_eph3_4S_resub1",
+                          "MCEventType": "ddbar", "BeamEnergy": "4S"})
+    best = entry("ddbar_X_exp0012_proc16_eph3_4S")
+    assert mc.match_info(prod, [entry("ddbar_X_exp0012_proc16"), best, entry("ddbar_X_exp0014")], {}) is best
+
+
+def test_per_sample_one_collection_per_sample(grid, campaign, capsys):
+    """ddbar (50001, 50002) is published; uubar (50003) is already in another collection and fails."""
+    grid.add_collection("/belle/collection/MC/MC16rd_proc16_uubar_W_4S_v1", grid.mdst("50003") + ["/belle/MC/x/mdst"])
+    assert run("-p", "50001-50003", "--info", campaign, "--per-sample", "--name", "{campaign}_{ds}_W_{energy}",
+               "--yes") == 1
+    collections = grid.state()["collections"]
+    assert collections["/belle/collection/MC/MC16rd_proc16_ddbar_W_4S_v1"]["datasets"] == grid.mdst("50001", "50002")
+    assert "/belle/collection/MC/MC16rd_proc16_uubar_W_4S_v2" not in collections
+    out = capsys.readouterr().out
+    summary = out[out.rindex("Summary"):]  # ddbar: request of 50004 (exp 16) not in -p
+    assert re.search(r"ddbar\s+4S\s+2\s+1\s+/belle/collection/MC/MC16rd_proc16_ddbar_W_4S_v1\s+published", summary)
+    assert re.search(r"uubar\s+4S\s+1\s+0\s+MC16rd_proc16_uubar_W_4S\s+FAILED", summary)
+
+
+def test_warns_about_requests_not_in_p(grid, campaign, tmp_path, capsys):
+    other = tmp_path / "other_production" / "exp0012_proc16"  # same sample, outside the directory of the requests
+    other.mkdir(parents=True)
+    (other / "grid_x.json").write_text(json.dumps({"ProductionName": "ddbar_other", "Campaign": CAMPAIGN,
+                                                   "MCEventType": "ddbar", "BeamEnergy": "4S"}))
+    assert run("-p", "50001-50002", "--info", tmp_path, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "1 request(s) of this sample" in out and PRODS["50004"]["name"] in out and "ddbar_other" not in out
+
+
 @pytest.mark.parametrize("argv, message", [
-    (["-p", "50001", "50004", "--info", "{campaign}"], "Productions not Done"),
-    (["-p", "50001", "50003", "--info", "{campaign}"], "do not share campaign, MC event type and beam energy"),
-    (["-p", "50001", "--info", "{campaign}/exp0014_proc16"], "50001 ddbar_MC16rd_proc16_exp0012_proc16_eph3_4S: "
-                                                              "no InfoMC entry"),
-    (["-p", "50001"], "The integrated luminosity is needed"),
+    (["-p", "50001", "50004", "--info", "{campaign}"], r"Productions not Done"),
+    (["-p", "50001", "50003", "--info", "{campaign}"], r"2 different samples(.|\n)+uubar\s+4S\s+1\s+50003\n"),
+    (["-p", "50001", "--info", "{campaign}/exp0014_proc16"], r"50001 ddbar_MC16rd_proc16_exp0012_proc16_eph3_4S: "
+                                                              r"no InfoMC entry"),
+    (["-p", "50001"], r"The integrated luminosity is needed"),
+    (["-p", "50001", "50003", "--per-sample", "--lumi", "1"], r"--lumi is the luminosity of one collection"),
+    (["-p", "50001", "50003", "--info", "{campaign}", "--per-sample", "--name", "fixed"],
+     r"--name 'fixed' would be the same for all 2 samples"),
 ])
 def test_refuses_before_changing_the_grid(grid, campaign, capsys, argv, message):
     assert run(*[a.format(campaign=campaign) for a in argv], "--yes") == 1
-    assert message in capsys.readouterr().out
+    assert re.search(message, capsys.readouterr().out)
     assert grid.changes() == []
 
 
@@ -221,3 +278,10 @@ def test_info_files_are_read_without_pyyaml(campaign, monkeypatch):
     for sample, data in expected["datasets"].items():
         for key in ("ProductionName", "luminosityGenerated", "beamEnergy"):
             assert parsed["datasets"][sample][key] == data[key]
+
+
+def test_header_lists_every_option():
+    block = mc.OPTIONS_BLOCK_RX.search(mc.__doc__).group()
+    options = {o for action in mc.build_parser()._actions for o in action.option_strings}
+    assert {o for o in options if not re.search(rf"(?<![\w-]){re.escape(o)}(?![\w-])", block)} == set()
+    assert "Options (only" not in mc.build_parser().format_help()  # --help prints argparse's own list
